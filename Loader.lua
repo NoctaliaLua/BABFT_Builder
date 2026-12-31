@@ -1,4 +1,4 @@
--- Only losers skid the code
+-- Build A Boat: box select for the Bind tool, select whitelists, Ctrl+Z / Ctrl+Y, Ctrl+D and a Circler mode on the trowel
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
 local CollectionService = game:GetService("CollectionService")
@@ -1012,6 +1012,41 @@ local function once(object)
 	return true
 end
 
+local modes = {"Move", "Rotate", "Clone", "Mirror", "Circler"}
+local muted, ring = {}, nil
+
+-- the game's mode button only knows its own four, so ours takes over the clicking
+local function addCircler()
+	local display = player.PlayerGui.TrowelToolDisplayGui
+	local button = display.ModeButton
+	if not once(button) then return end
+
+	for _, native in getconnections(button.MouseButton1Click) do
+		native:Disable()
+		table.insert(muted, native)
+	end
+	connect(button.MouseButton1Click, function()
+		display.Mode.Value = modes[(table.find(modes, display.Mode.Value) or 0) % #modes + 1]
+	end)
+
+	local icon = display.ModeImage.ModeImage
+	ring = round(make("Frame", {
+		BackgroundTransparency = 1, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.fromScale(0.75, 0.75), Visible = false,
+	}, icon), 20)
+	make("UIStroke", {Color = Color3.new(1, 1, 1), Thickness = 4}, ring)
+
+	local mine = ring
+	connect(display.Mode.Changed, function(mode)
+		unlockGui()
+		mine.Visible = mode == "Circler"
+		if mode == "Circler" then
+			icon.Image = ""
+			toast("Circler: select 2 blocks, press F", 3)
+		end
+	end)
+end
+
 local function selectedBindBlocks(items)
 	for _, group in groups do
 		for _, block in CollectionService:GetTagged(group.tag) do
@@ -1079,6 +1114,8 @@ hooks.PaintingTool = {"active", function(env)
 end}
 
 hooks.TrowelTool = {"performServerOperatoin", function(env, tool)
+	addCircler()
+
 	local add = env.addSelection
 	selections[tool] = {
 		env = env,
@@ -1288,6 +1325,7 @@ local function duplicate(tool)
 
 	duplicating = true
 	local mode = player.PlayerGui.TrowelToolDisplayGui.Mode
+	local previous = mode.Value
 	local cframe = blocks[1].PrimaryPart.CFrame
 	local folder = ownerFolder()
 	local count = #folder:GetChildren()
@@ -1300,7 +1338,9 @@ local function duplicate(tool)
 			mode.Value = "Clone"
 			env.performServerOperatoin(cframe, cframe)
 		end)
-		mode.Value = "Move"
+		-- the game drops back to Move after a clone, let that land before switching back
+		task.wait()
+		mode.Value = previous
 		duplicating = false
 
 		if not ok then warn(err) end
@@ -1313,13 +1353,196 @@ end
 ContextActionService:BindActionAtPriority("BabftDuplicate", function(_, state)
 	local character = player.Character
 	local tool = character and character:FindFirstChild("TrowelTool")
-	if state ~= Enum.UserInputState.Begin or not ctrlDown() or not (tool and selections[tool])
-		or player.PlayerGui.TrowelToolDisplayGui.Mode.Value ~= "Move" then
+	if state ~= Enum.UserInputState.Begin or not ctrlDown() or not (tool and selections[tool]) then
 		return Enum.ContextActionResult.Pass
 	end
 	duplicate(tool)
 	return Enum.ContextActionResult.Sink
 end, false, 3000, Enum.KeyCode.D)
+
+-- Circler: turns the selection around its middle, a copy at a time, until it closes into a circle
+
+local function halfWidth(part, direction)
+	local cframe, size = part.CFrame, part.Size
+	return (math.abs(direction:Dot(cframe.RightVector)) * size.X
+		+ math.abs(direction:Dot(cframe.UpVector)) * size.Y
+		+ math.abs(direction:Dot(cframe.LookVector)) * size.Z) / 2
+end
+
+local function turnAround(center, axis, angle)
+	return CFrame.new(center) * CFrame.fromAxisAngle(axis, angle) * CFrame.new(-center)
+end
+
+-- the circle has to hold every block, out of the ways that do, the one facing the camera wins
+local function circleAxis(blocks, pivot)
+	local look = workspace.CurrentCamera.CFrame.LookVector
+	local best, bestScore = nil, -math.huge
+
+	for _, axis in {pivot.RightVector, pivot.UpVector, pivot.LookVector} do
+		local depth = 0
+		for _, block in blocks do
+			depth = math.max(depth, math.abs((block.PrimaryPart.Position - pivot.Position):Dot(axis)))
+		end
+
+		local score = math.abs(look:Dot(axis)) - (depth > 0.1 and 10 + depth or 0)
+		if score > bestScore then
+			best, bestScore = axis, score
+		end
+	end
+	return best
+end
+
+-- widest turn that leaves no gap, where the outer corners of two copies just touch
+local function widestTurn(blocks, center, axis)
+	local widest
+	for _, block in blocks do
+		local part = block.PrimaryPart
+		local out = part.Position - center
+		out -= axis * out:Dot(axis)
+
+		if out.Magnitude > 0.1 then
+			local edge = out.Magnitude + halfWidth(part, out.Unit)
+			local angle = 2 * math.atan2(halfWidth(part, axis:Cross(out.Unit)), edge)
+			widest = math.min(widest or angle, angle)
+		end
+	end
+	return widest
+end
+
+local function sides(cframe, size)
+	return {{cframe.RightVector, size.X}, {cframe.UpVector, size.Y}, {cframe.LookVector, size.Z}}
+end
+
+-- same space, a block turned onto its own side still counts
+local function covers(part, cframe, size)
+	if (part.Position - cframe.Position).Magnitude > 0.05 then return false end
+
+	local own = sides(part.CFrame, part.Size)
+	for _, side in sides(cframe, size) do
+		local found = false
+		for _, other in own do
+			if math.abs(side[1]:Dot(other[1])) > 0.999 and math.abs(side[2] - other[2]) < 0.05 then found = true end
+		end
+		if not found then return false end
+	end
+	return true
+end
+
+-- how often the selection already repeats around the circle, so nothing lands on top of itself
+local function repeatsOf(blocks, center, axis)
+	for times = #blocks, 2, -1 do
+		local turn = turnAround(center, axis, 2 * math.pi / times)
+		local all = true
+
+		for _, block in blocks do
+			local moved, size = turn * block.PrimaryPart.CFrame, block.PrimaryPart.Size
+			local found = false
+			for _, other in blocks do
+				if covers(other.PrimaryPart, moved, size) then
+					found = true
+					break
+				end
+			end
+			if not found then
+				all = false
+				break
+			end
+		end
+
+		if all then return times end
+	end
+	return 1
+end
+
+local function circle()
+	local character = player.Character
+	local tool = character and character:FindFirstChild("TrowelTool")
+	if busy or duplicating or not (tool and selections[tool]) then return end
+	if player.PlayerGui.TrowelToolDisplayGui.Mode.Value ~= "Circler" then return end
+
+	local selection = selections[tool]
+	local env = selection.env
+	local blocks = env.getSelectedModels()
+	if #blocks < 2 then
+		toast("Select 2 blocks, one straight above the other", 3)
+		return
+	end
+
+	local pivot = env.GetBoundingBox(blocks, blocks[1].PrimaryPart.CFrame.Rotation)
+	local center = pivot.Position
+	local axis = circleAxis(blocks, pivot)
+	local widest = widestTurn(blocks, center, axis)
+	if not widest then
+		toast("Those blocks are all in the middle of the circle", 3)
+		return
+	end
+
+	local repeats = repeatsOf(blocks, center, axis)
+	local steps = math.ceil(math.ceil(2 * math.pi / widest - 0.001) / repeats) * repeats
+	local angle = 2 * math.pi / steps
+	local copies = steps / repeats - 1
+	if copies < 1 then
+		toast("That's already a full circle")
+		return
+	end
+
+	local need = {}
+	for _, block in blocks do
+		need[block.Name] = (need[block.Name] or 0) + env.getBlockValue(block) * copies
+	end
+	local data = Players[ownerFolder().Name].Data
+	for name, amount in need do
+		local stock = data:FindFirstChild(name)
+		if stock and stock.Value < stock.Used.Value + amount then
+			toast("Needs " .. math.ceil(amount) .. " more " .. displayName(name), 3)
+			return
+		end
+	end
+
+	local zone = getZone()
+	for i = 1, copies do
+		local turn = turnAround(center, axis, angle * i)
+		for _, block in blocks do
+			if not env.isPartInZone(turn * block.PrimaryPart.CFrame, zone) then
+				toast("The circle would leave your plot", 3)
+				return
+			end
+		end
+	end
+
+	busy = true
+	local items, whole = {}, blockSet(selection)
+	local picked = handleSet(whole)
+	local done = 0
+
+	for i = 1, copies do
+		if tool.Parent ~= player.Character then break end
+		toast("Circling " .. i .. "/" .. copies, 30)
+
+		local turn = turnAround(center, axis, angle * i)
+		local ok, made = pcall(tool.OperationRF.InvokeServer, tool.OperationRF, blocks, pivot, turn * pivot, "Clone")
+		if not (ok and made and #made > 0) then
+			if not ok then warn(made) end
+			break
+		end
+
+		for _, block in made do
+			items[handleFor(block)] = false
+			whole[block] = true
+		end
+		done = i
+	end
+
+	if next(items) then push("Circle", items, picked) end
+	-- the whole circle stays selected, ready to be moved
+	if tool.Parent == player.Character then reselect(selection, handleSet(whole)) end
+	settle()
+	busy = false
+	toolChanged()
+
+	local degrees = string.format("%.4g°", math.deg(angle))
+	toast(done == copies and "Circle done, every " .. degrees or "Only made " .. done .. " of " .. copies .. " copies", 3)
+end
 
 -- a click or drag is judged once the button is let go
 connect(RunService.Heartbeat, function()
@@ -1343,6 +1566,11 @@ connect(UserInputService.InputBegan, function(input, processed)
 		if character and character:FindFirstChild("BindTool") then
 			start = UserInputService:GetMouseLocation()
 		end
+		return
+	end
+
+	if input.KeyCode == Enum.KeyCode.F and not processed then
+		circle()
 		return
 	end
 
@@ -1397,7 +1625,15 @@ getgenv().stopBoxBind = function()
 	end
 	ContextActionService:UnbindAction("BabftDuplicate")
 	unlockGui()
+	for _, native in muted do
+		pcall(native.Enable, native)
+	end
+	if ring then ring:Destroy() end
+	local display = player.PlayerGui:FindFirstChild("TrowelToolDisplayGui")
+	if display and display.Mode.Value == "Circler" then
+		display.Mode.Value = "Move"
+	end
 	gui:Destroy()
 end
 
-getgenv().babft = {undo = undo, redo = redo, select = selectBox, off = off, history = undoStack}
+getgenv().babft = {undo = undo, redo = redo, select = selectBox, circle = circle, off = off, history = undoStack}
